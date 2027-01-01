@@ -1,0 +1,143 @@
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from PIL import Image
+
+try:
+    import mediapipe as mp
+
+    _HANDS = mp.solutions.hands
+    MP_ERROR = None
+except Exception as e:
+    _HANDS = None
+    MP_ERROR = str(e)
+
+_cache = {}
+
+
+@dataclass
+class Hand:
+    pts: np.ndarray
+    label: str
+    score: float
+
+
+def _detector():
+    if _HANDS is None:
+        raise RuntimeError(
+            "MediaPipe konnte nicht geladen werden: " + str(MP_ERROR)
+            + " Installiere mit: pip install mediapipe"
+        )
+    if "det" not in _cache:
+        _cache["det"] = _HANDS.Hands(
+            static_image_mode=True,
+            max_num_hands=8,
+            model_complexity=1,
+            min_detection_confidence=0.3,
+        )
+    return _cache["det"]
+
+
+def detect_hands(image: Image.Image):
+    rgb = np.array(image.convert("RGB"))
+    h, w = rgb.shape[:2]
+    res = _detector().process(rgb)
+    hands = []
+    if not res.multi_hand_landmarks:
+        return hands
+    for lm, hd in zip(res.multi_hand_landmarks, res.multi_handedness):
+        pts = np.array([[p.x * w, p.y * h] for p in lm.landmark], dtype=np.float32)
+        c = hd.classification[0]
+        hands.append(Hand(pts, c.label, float(c.score)))
+    return hands
+
+
+def palm_size(hand: Hand) -> float:
+    return float(np.linalg.norm(hand.pts[9] - hand.pts[0])) + 1e-6
+
+
+def hand_mask(hand: Hand, shape, grow: float = 0.3) -> np.ndarray:
+    h, w = shape[:2]
+    m = np.zeros((h, w), np.uint8)
+    hull = cv2.convexHull(hand.pts.astype(np.int32))
+    cv2.fillConvexPoly(m, hull, 1)
+    r = max(1, int(palm_size(hand) * grow))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    return cv2.dilate(m, k).astype(bool)
+
+
+def skeleton_image(image: Image.Image, hands) -> Image.Image:
+    arr = np.array(image.convert("RGB"))
+    conns = _HANDS.HAND_CONNECTIONS if _HANDS is not None else []
+    for hd in hands:
+        p = hd.pts.astype(int)
+        for a, b in conns:
+            cv2.line(arr, tuple(p[a]), tuple(p[b]), (255, 255, 0), 2)
+        for x, y in p:
+            cv2.circle(arr, (int(x), int(y)), 3, (0, 255, 0), -1)
+    return Image.fromarray(arr)
+
+
+def signature(hand: Hand) -> np.ndarray:
+    p = hand.pts - hand.pts[0]
+    v = p[9]
+    s = np.linalg.norm(v) + 1e-6
+    th = -np.pi / 2 - np.arctan2(v[1], v[0])
+    R = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+    return (p / s) @ R.T
+
+
+def distance(a: Hand, b: Hand) -> float:
+    return float(np.mean(np.linalg.norm(signature(a) - signature(b), axis=1)))
+
+
+def match(base_hands, ref_hands):
+    pairs = []
+    for i, a in enumerate(base_hands):
+        for j, b in enumerate(ref_hands):
+            d = distance(a, b)
+            if a.label != b.label:
+                d += 0.15
+            pairs.append((d, i, j))
+    pairs.sort()
+    used_i, used_j, out = set(), set(), []
+    for d, i, j in pairs:
+        if i in used_i or j in used_j:
+            continue
+        used_i.add(i)
+        used_j.add(j)
+        out.append((i, j, d))
+    return sorted(out)
+
+
+def _match_color(warped, base, a_mask, b_mask):
+    wl = cv2.cvtColor(warped.astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
+    bl = cv2.cvtColor(base.astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
+    if a_mask.sum() < 20 or b_mask.sum() < 20:
+        return warped
+    dm = bl[b_mask].mean(0) - wl[a_mask].mean(0)
+    dm[0] *= 0.5
+    wl = wl + dm
+    out = cv2.cvtColor(wl, cv2.COLOR_LAB2RGB)
+    return np.clip(out * 255, 0, 255).astype(np.uint8)
+
+
+def transplant(base, ref, hb: Hand, hr: Hand, opacity=1.0, feather=0.08, skin=True):
+    h, w = base.shape[:2]
+    M, _ = cv2.estimateAffinePartial2D(hr.pts, hb.pts, method=cv2.LMEDS)
+    if M is None:
+        return base
+    warped = cv2.warpAffine(
+        ref, M, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE
+    )
+    mref = hand_mask(hr, ref.shape).astype(np.uint8) * 255
+    alpha = cv2.warpAffine(mref, M, (w, h), flags=cv2.INTER_LINEAR) > 127
+    if not alpha.any():
+        return base
+    if skin:
+        warped = _match_color(warped, base, alpha, hand_mask(hb, base.shape))
+    sigma = max(1.0, palm_size(hb) * feather)
+    a = cv2.GaussianBlur(alpha.astype(np.float32), (0, 0), sigma)[..., None] * opacity
+    out = base.astype(np.float32) * (1 - a) + warped.astype(np.float32) * a
+    return np.clip(out, 0, 255).astype(np.uint8)
